@@ -1,36 +1,14 @@
 import json
 import re
-import time
-import urllib.parse
-import urllib.request
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 BASE_URL = "https://mobilnitabla.cz"
 
-# Hlavičky napodobující běžný prohlížeč Chrome v češtině (ochrana proti blokování)
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
-    "Accept-Language": "cs-CZ,cs;q=0.9,en;q=0.8",
-    "Referer": "https://mobilnitabla.cz/",
-    "Cache-Control": "no-cache",
-}
-
 IGNORED_NOTES = {
     "", "-", "—", "bez reklamy", "nema", "nemá", "standard", "standardní",
-    "základní", "pid", "klasický", "klasický nátěr", "bez polepu"
+    "základní", "pid", "klasický", "klasický nátěr", "bez polepu", "neznámý"
 }
-
-
-def fetch_text(url):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        raw = resp.read()
-        return raw.decode("utf-8", errors="replace")
 
 
 def infer_tram_type(reg_str):
@@ -85,13 +63,12 @@ def guess_colors(text):
 
 
 def is_valid_ad_note(note):
-    clean = note.strip()
+    clean = re.sub(r"\s+", " ", str(note)).strip()
     if len(clean) < 2:
         return False
     if clean.lower() in IGNORED_NOTES:
         return False
-    # Vyřadíme čistě číselné údaje (např. linku nebo pořadí)
-    if re.fullmatch(r"\d{1,4}", clean):
+    if re.fullmatch(r"\d{1,4}(:\d{2})?", clean):
         return False
     return True
 
@@ -105,7 +82,6 @@ def add_record(records, reg, typ, popis):
         return
     typ = (typ or "").strip() or infer_tram_type(reg)
 
-    # Pokud už vůz máme, ponecháme delší/podrobnější popis
     if reg in records and len(records[reg]["popis"]) >= len(popis):
         return
 
@@ -120,38 +96,6 @@ def add_record(records, reg, typ, popis):
     if stripe:
         entry["pruh"] = stripe
     records[reg] = entry
-
-
-def parse_html_tables(html, records):
-    soup = BeautifulSoup(html, "html.parser")
-    for tr in soup.select("table tr"):
-        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-        if len(cells) < 2:
-            continue
-        reg = None
-        reg_idx = -1
-        for i, c in enumerate(cells[:3]):
-            m = re.search(r"\b(\d{4})\b", c)
-            if m:
-                reg = m.group(1)
-                reg_idx = i
-                break
-        if not reg:
-            continue
-
-        typ = ""
-        notes = []
-        for i, c in enumerate(cells):
-            if i == reg_idx or not c or c == "-":
-                continue
-            if any(k in c.lower() for k in ["15t", "14t", "52t", "t3", "kt8", "škoda", "tatra", "sor", "solaris"]):
-                if not typ:
-                    typ = c
-                    continue
-            notes.append(c)
-
-        if notes:
-            add_record(records, reg, typ, " • ".join(notes))
 
 
 def walk_json_for_ads(data, records):
@@ -169,7 +113,7 @@ def walk_json_for_ads(data, records):
                     break
 
         note_val = None
-        for nk in ["reklama", "polep", "poznamka", "pozn", "note", "notes", "ad", "nater", "popis", "desc", "info", "cvr"]:
+        for nk in ["reklama", "polep", "poznamka", "pozn", "note", "notes", "ad", "nater", "popis", "desc", "info", "cvr", "komentar"]:
             if nk in keys_lower:
                 raw_n = data[keys_lower[nk]]
                 if isinstance(raw_n, str) and is_valid_ad_note(raw_n):
@@ -190,104 +134,145 @@ def walk_json_for_ads(data, records):
                 walk_json_for_ads(v, records)
 
 
-def discover_extra_endpoints(html):
+def parse_rendered_html(html, records):
     soup = BeautifulSoup(html, "html.parser")
-    page_urls = set()
-    data_urls = set()
 
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if any(k in href.lower() for k in ["voz", "reklam", "polep", "tram", "seznam"]):
-            full = urllib.parse.urljoin(BASE_URL, href)
-            if full.startswith(BASE_URL):
-                page_urls.add(full)
+    # 1. Klasické HTML tabulky (pokud mají sloupce s poznámkou/polepem/reklamou)
+    for table in soup.select("table"):
+        headers = [th.get_text(" ", strip=True).lower() for th in table.select("thead th, tr:first-child th")]
+        ad_col = -1
+        typ_col = -1
+        reg_col = -1
+        for idx, h in enumerate(headers):
+            if any(k in h for k in ["reklam", "polep", "pozn", "nátěr", "nater", "info"]):
+                ad_col = idx
+            elif any(k in h for k in ["typ", "model"]):
+                typ_col = idx
+            elif any(k in h for k in ["ev", "číslo", "cislo", "vůz", "vuz"]):
+                reg_col = idx
 
-    # Hledání vložených odkazů na JSON nebo API v HTML a JS skriptech
-    for m in re.findall(r'["\']((?:https?://[^"\']+)?(?:/api/[^"\']+|/data/[^"\']+|[^"\']+\.json))["\']', html):
-        full = urllib.parse.urljoin(BASE_URL, m)
-        if full.startswith(BASE_URL):
-            data_urls.add(full)
+        for tr in table.select("tr"):
+            cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(cells) < 2:
+                continue
 
-    script_urls = []
-    for s in soup.find_all("script", src=True):
-        full = urllib.parse.urljoin(BASE_URL, s["src"])
-        if full.startswith(BASE_URL):
-            script_urls.append(full)
+            reg = None
+            found_reg_idx = -1
+            if 0 <= reg_col < len(cells):
+                m = re.search(r"\b(\d{4})\b", cells[reg_col])
+                if m:
+                    reg = m.group(1)
+                    found_reg_idx = reg_col
+            if not reg:
+                for i, c in enumerate(cells[:3]):
+                    m = re.search(r"\b(\d{4})\b", c)
+                    if m:
+                        reg = m.group(1)
+                        found_reg_idx = i
+                        break
+            if not reg:
+                continue
 
-    return sorted(page_urls), sorted(data_urls), script_urls[:3]
+            typ = cells[typ_col] if 0 <= typ_col < len(cells) else ""
+            if 0 <= ad_col < len(cells):
+                add_record(records, reg, typ, cells[ad_col])
+            else:
+                # Pokud hlavička nemá jasný sloupec, vezmeme poznámky mimo linku/typ
+                extra = [
+                    c for i, c in enumerate(cells)
+                    if i != found_reg_idx and i != typ_col and c and c != "-"
+                ]
+                if extra:
+                    add_record(records, reg, typ, " • ".join(extra))
 
 
 def main():
-    print(f"Stahuji hlavní stránku {BASE_URL} ...")
-    try:
-        main_html = fetch_text(BASE_URL)
-    except Exception as e:
-        print(f"Nepodařilo se připojit k {BASE_URL}: {e}")
-        return
-
     records = {}
-    parse_html_tables(main_html, records)
+    captured_json_urls = []
 
-    # Kontrola vloženého JSONu přímo v HTML (např. __NEXT_DATA__ nebo skript)
-    for m in re.findall(r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>', main_html, re.S):
-        try:
-            walk_json_for_ads(json.loads(m), records)
-        except Exception:
-            pass
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="cs-CZ",
+        )
+        page = context.new_page()
 
-    page_urls, data_urls, script_urls = discover_extra_endpoints(main_html)
+        def handle_response(response):
+            try:
+                ct = (response.headers.get("content-type") or "").lower()
+                url = response.url
+                if "json" in ct or url.endswith(".json") or "/api/" in url or "firebase" in url or "supabase" in url:
+                    captured_json_urls.append(url)
+                    data = response.json()
+                    walk_json_for_ads(data, records)
+            except Exception:
+                pass
 
-    # Prohledání hlavních JS souborů stránky, jestli neobsahují skrytý odkaz na API/JSON
-    for js_url in script_urls:
-        try:
-            time.sleep(0.5)
-            js_text = fetch_text(js_url)
-            for m in re.findall(r'["\']((?:https?://[^"\']+)?(?:/api/[^"\']+|/data/[^"\']+|[^"\']+\.json))["\']', js_text):
-                full = urllib.parse.urljoin(BASE_URL, m)
-                if full.startswith(BASE_URL):
-                    data_urls.add(full)
-        except Exception:
-            pass
+        page.on("response", handle_response)
 
-    print(f"Nalezeno podstránek: {len(page_urls)}, nalezeno JSON/API odkazů: {len(data_urls)}")
+        print(f"Otevírám v prohlížeči: {BASE_URL} ...")
+        page.goto(BASE_URL, wait_until="networkidle", timeout=45000)
+        page.wait_for_timeout(3000)
 
-    for url in list(data_urls)[:15]:
-        try:
-            time.sleep(0.6)
-            print(f"Kontroluji datový zdroj: {url}")
-            txt = fetch_text(url)
-            walk_json_for_ads(json.loads(txt), records)
-        except Exception as e:
-            print(f"  -> přeskočeno ({e})")
+        html_main = page.content()
+        parse_rendered_html(html_main, records)
 
-    for url in page_urls[:15]:
-        try:
-            time.sleep(0.6)
-            print(f"Kontroluji podstránku: {url}")
-            html = fetch_text(url)
-            parse_html_tables(html, records)
-        except Exception as e:
-            print(f"  -> přeskočeno ({e})")
+        # Zjistíme všechny odkazy v navigaci / na stránce
+        soup = BeautifulSoup(html_main, "html.parser")
+        links = []
+        seen = {BASE_URL, BASE_URL + "/"}
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            if href.startswith("/"):
+                full = BASE_URL + href
+            elif href.startswith(BASE_URL):
+                full = href
+            else:
+                continue
+            if full not in seen:
+                seen.add(full)
+                links.append((a.get_text(" ", strip=True), full))
+
+        print(f"Nalezené odkazy na webu ({len(links)}): {[t + ' -> ' + u for t, u in links[:12]]}")
+
+        # Projdeme stránky, které vypadají jako vozy / reklamy / vypravenost
+        for label, url in links:
+            if any(k in (label + " " + url).lower() for k in ["voz", "reklam", "polep", "tram", "seznam", "vyprav"]):
+                try:
+                    print(f"Otevírám podstránku: {url}")
+                    page.goto(url, wait_until="networkidle", timeout=30000)
+                    page.wait_for_timeout(2500)
+                    parse_rendered_html(page.content(), records)
+                except Exception as e:
+                    print(f"  -> chyba podstránky: {e}")
+
+        browser.close()
+
+    print(f"Zachycených datových JSON/API přenosů: {len(captured_json_urls)}")
+    for u in captured_json_urls[:10]:
+        print(f"  -> JSON zdroj: {u}")
 
     if not records:
-        print("Upozornění: Zatím nebyly nalezeny žádné záznamy o polepech (stránka může data načítat až po spuštění JavaScriptu nebo používá jinou strukturu).")
+        print("Upozornění: Ani po spuštění JavaScriptu nebyly nalezeny žádné záznamy polepů.")
         return
 
     sorted_list = [records[k] for k in sorted(records.keys(), key=lambda x: int(x))]
     with open("polepy_seznam.json", "w", encoding="utf-8") as f:
         json.dump(sorted_list, f, ensure_ascii=False, indent=2)
 
-    # Slovník podle ev. č. přímo pro mapovou aplikaci (VehicleSilhouette)
     by_reg = {
-        item["ev_cislo"]: {
-            k: v for k, v in item.items() if k != "ev_cislo"
-        }
+        item["ev_cislo"]: {k: v for k, v in item.items() if k != "ev_cislo"}
         for item in sorted_list
     }
     with open("polepy.json", "w", encoding="utf-8") as f:
         json.dump(by_reg, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
-    print(f"Hotovo! Uloženo {len(sorted_list)} vozů s polepem do polepy_seznam.json a polepy.json.")
+    print(f"Hotovo! Uloženo {len(sorted_list)} vozů do polepy_seznam.json a polepy.json.")
 
 
 if __name__ == "__main__":
