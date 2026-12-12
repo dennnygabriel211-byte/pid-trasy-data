@@ -1,0 +1,42 @@
+name: Scrape Polepy MobilniTabla
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  scrape-ads:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stažení repozitáře
+        uses: actions/checkout@v4
+
+      - name: Nastavení Pythonu
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalace knihoven a prohlížeče
+        run: |
+          pip install playwright beautifulsoup4
+          playwright install chromium --with-deps
+
+      - name: Spuštění skriptu pro stažení polepů
+        run: python scrape_polepy.py
+
+      - name: Uložení změn do GitHubu (jen pokud došlo ke změně)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main || true
+          git add polepy.json polepy_seznam.json || true
+          if git diff --cached --quiet; then
+            echo "Žádné změny oproti předchozímu dni – neprovádím commit."
+          else
+            git commit -m "Aktualizace polepů ($(date -u +'%Y-%m-%d'))"
+            git push origin main
+          fi
